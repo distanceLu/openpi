@@ -20,8 +20,10 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import time
+import traceback
 from typing import TYPE_CHECKING, Any
 
 os.environ.setdefault("MUJOCO_GL", "osmesa")
@@ -68,6 +70,7 @@ def parse_args() -> argparse.Namespace:
         default=str(pi05_checkpoint_dir),
     )
     parser.add_argument("--lora-adapter-path", default=None)
+    parser.add_argument("--init-trainable-ckpt", default=None, help="Initialize actor/critic trainable parameters from an AcceRL checkpoint; start a new optimizer.")
     parser.add_argument("--reference-dir", default=str(pi05_checkpoint_dir))
     parser.add_argument("--assets-dir", default=str(pi05_checkpoint_dir / "assets"))
     parser.add_argument("--libero-repo-dir", default=str(workspace_root / "AcceRL" / "LIBERO"))
@@ -91,6 +94,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-episode-steps", type=int, default=300)
     parser.add_argument("--action-chunk-steps", type=int, default=1)
+    parser.add_argument("--libero-hard-reset", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--reset-timeout-seconds", type=float, default=60.0)
+    parser.add_argument("--rollout-request-timeout-seconds", type=float, default=120.0)
+    parser.add_argument("--replay-wait-timeout-seconds", type=float, default=180.0)
 
     parser.add_argument("--num-trainer-gpus", type=int, default=1)
     parser.add_argument("--num-inference-actors", type=int, default=1)
@@ -187,6 +194,7 @@ def build_pi05_cfg(args: argparse.Namespace) -> Pi05AcceRLConfig:
         compute_dtype=args.compute_dtype,
         trainable_scope=args.trainable_scope,
         action_chunk_steps=args.action_chunk_steps,
+        init_trainable_ckpt=args.init_trainable_ckpt,
     )
     cfg.validate()
     return cfg
@@ -212,11 +220,24 @@ class Trajectory:
     is_terminal: bool
     policy_versions: np.ndarray
     insert_times_ms: np.ndarray
-    sample_uses: int = 0
 
     @property
     def num_steps(self) -> int:
         return len(self.rewards)
+
+
+@dataclass
+class ReplayEntry:
+    trajectory: Trajectory
+    available_indices: np.ndarray
+    sample_uses: np.ndarray
+
+
+@dataclass
+class SampledTrajectory:
+    # Retain the full trajectory for GAE, but train only on the selected steps.
+    trajectory: Trajectory
+    indices: np.ndarray
 
 
 @ray.remote
@@ -251,7 +272,7 @@ class ReplayBufferActor:
 
     def __init__(self, capacity: int):
         # Keep capacity in trajectories, matching ds_libero_ppo_discrete.py.
-        self.trajectories: deque[Trajectory] = deque(maxlen=int(capacity))
+        self.trajectories: deque[ReplayEntry] = deque(maxlen=int(capacity))
         self.total_added = 0
         self.total_sampled = 0
         self.total_stale_discarded = 0
@@ -259,11 +280,17 @@ class ReplayBufferActor:
     def add_trajectory(self, trajectory: Trajectory) -> None:
         if trajectory.num_steps <= 0:
             return
-        self.trajectories.append(trajectory)
+        self.trajectories.append(
+            ReplayEntry(
+                trajectory=trajectory,
+                available_indices=np.arange(trajectory.num_steps, dtype=np.int64),
+                sample_uses=np.zeros(trajectory.num_steps, dtype=np.int64),
+            )
+        )
         self.total_added += 1
 
     def total_steps(self) -> int:
-        return sum(trajectory.num_steps for trajectory in self.trajectories)
+        return sum(len(entry.available_indices) for entry in self.trajectories)
 
     def size(self) -> int:
         return len(self.trajectories)
@@ -274,51 +301,57 @@ class ReplayBufferActor:
         current_policy_version: int,
         max_policy_lag: int,
         max_sample_reuse: int,
-    ) -> list[Trajectory]:
+    ) -> list[SampledTrajectory]:
+        """Select exactly the requested number of steps, with full GAE context."""
         if not self.trajectories:
             return []
 
-        def is_fresh(trajectory: Trajectory) -> bool:
+        def is_fresh(entry: ReplayEntry) -> bool:
             if max_policy_lag <= 0:
                 return True
-            oldest_version = int(np.min(trajectory.policy_versions))
+            oldest_version = int(np.min(entry.trajectory.policy_versions[entry.available_indices]))
             return current_policy_version - oldest_version <= max_policy_lag
 
-        fresh: list[Trajectory] = []
-        for trajectory in self.trajectories:
-            if is_fresh(trajectory):
-                fresh.append(trajectory)
+        fresh: list[ReplayEntry] = []
+        for entry in self.trajectories:
+            if is_fresh(entry):
+                fresh.append(entry)
             else:
                 self.total_stale_discarded += 1
         self.trajectories = deque(fresh, maxlen=self.trajectories.maxlen)
         if not fresh:
             return []
 
-        selected: list[Trajectory] = []
+        selected: list[tuple[ReplayEntry, np.ndarray]] = []
         selected_steps = 0
         # Prefer newest data; random order is actively harmful when the learner
         # can update faster than rollout workers produce trajectories.
-        candidates = sorted(fresh, key=lambda item: int(np.max(item.insert_times_ms)), reverse=True)
-        for trajectory in candidates:
-            selected.append(trajectory)
-            selected_steps += trajectory.num_steps
-            if selected_steps >= minimum_steps:
+        candidates = sorted(
+            fresh,
+            key=lambda entry: int(np.max(entry.trajectory.insert_times_ms[entry.available_indices])),
+            reverse=True,
+        )
+        for entry in candidates:
+            indices = entry.available_indices[: minimum_steps - selected_steps]
+            selected.append((entry, indices))
+            selected_steps += len(indices)
+            if selected_steps == minimum_steps:
                 break
         if selected_steps < minimum_steps:
             return []
 
-        selected_ids = {id(trajectory) for trajectory in selected}
-        retained: list[Trajectory] = []
-        for trajectory in self.trajectories:
-            if id(trajectory) not in selected_ids:
-                retained.append(trajectory)
-                continue
-            trajectory.sample_uses += 1
+        # Commit usage only after a complete batch has been assembled.
+        for entry, indices in selected:
+            entry.sample_uses[indices] += 1
             self.total_sampled += 1
-            if max_sample_reuse <= 0 or trajectory.sample_uses < max_sample_reuse:
-                retained.append(trajectory)
-        self.trajectories = deque(retained, maxlen=self.trajectories.maxlen)
-        return selected
+            if max_sample_reuse > 0:
+                available = entry.available_indices
+                entry.available_indices = available[entry.sample_uses[available] < max_sample_reuse]
+        self.trajectories = deque(
+            (entry for entry in self.trajectories if len(entry.available_indices) > 0),
+            maxlen=self.trajectories.maxlen,
+        )
+        return [SampledTrajectory(entry.trajectory, indices) for entry, indices in selected]
 
     def get_stats(self) -> dict[str, float]:
         return {
@@ -330,8 +363,17 @@ class ReplayBufferActor:
         }
 
 
-def _reset_env(env: Any) -> dict[str, Any]:
-    result = env.reset()
+def _reset_env(env: Any, timeout_seconds: float) -> dict[str, Any]:
+    def handle_timeout(_signum: int, _frame: Any) -> None:
+        raise TimeoutError(f"LIBERO reset exceeded {timeout_seconds:g} seconds")
+
+    previous_handler = signal.signal(signal.SIGALRM, handle_timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, timeout_seconds)
+        result = env.reset()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
     return result[0] if isinstance(result, tuple) else result
 
 
@@ -364,6 +406,11 @@ class InferenceActor(InferenceActorCom):
         self.requests: list[tuple[model_types.Observation[torch.Tensor], bool]] = []
         self.promises: list[asyncio.Future[dict[str, Any]]] = []
         self.last_process_time = time.monotonic()
+        self.inference_seconds = 0.0
+        self.inference_batches = 0
+        self.inference_requests = 0
+        self.inference_latency_seconds = 0.0
+        self.inference_completed_requests = 0
         self.background_task = asyncio.get_event_loop().create_task(self._batch_loop())
         self.background_task.add_done_callback(self._on_background_task_done)
         print(
@@ -377,10 +424,31 @@ class InferenceActor(InferenceActorCom):
         observation: model_types.Observation[torch.Tensor],
         deterministic: bool = False,
     ) -> dict[str, Any]:
+        started_at = time.perf_counter()
         promise = asyncio.get_running_loop().create_future()
         self.requests.append((observation, deterministic))
         self.promises.append(promise)
-        return await promise
+        result = await promise
+        self.inference_latency_seconds += time.perf_counter() - started_at
+        self.inference_completed_requests += 1
+        return result
+
+    async def get_timing_stats(self) -> dict[str, float]:
+        metrics = {
+            "system/inference_busy_seconds": self.inference_seconds,
+            "system/inference_batch_seconds_mean": self.inference_seconds / max(self.inference_batches, 1),
+            "system/inference_seconds_per_action_chunk": self.inference_seconds / max(self.inference_requests, 1),
+            "system/inference_request_latency_seconds_mean": self.inference_latency_seconds
+            / max(self.inference_completed_requests, 1),
+            "system/inference_batches": float(self.inference_batches),
+            "system/inference_requests": float(self.inference_requests),
+        }
+        self.inference_seconds = 0.0
+        self.inference_batches = 0
+        self.inference_requests = 0
+        self.inference_latency_seconds = 0.0
+        self.inference_completed_requests = 0
+        return metrics
 
     async def _batch_loop(self) -> None:
         while True:
@@ -399,7 +467,11 @@ class InferenceActor(InferenceActorCom):
             del self.promises[:batch_count]
             self.last_process_time = time.monotonic()
             try:
+                started_at = time.perf_counter()
                 results = self._run_dynamic_batch(requests)
+                self.inference_seconds += time.perf_counter() - started_at
+                self.inference_batches += 1
+                self.inference_requests += batch_count
                 for promise, result in zip(promises, results, strict=True):
                     if not promise.done():
                         promise.set_result(result)
@@ -462,9 +534,9 @@ class InferenceActor(InferenceActorCom):
         with torch.no_grad():
             return float(self.nested_mdp.compute_value(observation)[0].cpu().item())
 
-    def receive_and_update_weights(self, group_name: str) -> None:
+    def receive_and_update_weights(self, group_name: str, policy_version: int) -> None:
         super().receive_and_update_weights(group_name)
-        self.policy_version += 1
+        self.policy_version = policy_version
 
     def align_broadcast_dtypes(self, trainer_signature: list[tuple[str, str, tuple[int, ...], str]]) -> None:
         """Match inference parameter dtypes after DeepSpeed applies BF16 casting."""
@@ -505,6 +577,9 @@ class RolloutWorkerActor:
         max_episode_steps: int,
         gamma: float,
         seed: int,
+        libero_hard_reset: bool,
+        reset_timeout_seconds: float,
+        rollout_request_timeout_seconds: float,
     ):
         self.inference_actor = inference_actor
         self.replay_buffer = replay_buffer
@@ -514,19 +589,29 @@ class RolloutWorkerActor:
         self.rollout_local_buf = rollout_local_buf
         self.max_episode_steps = max_episode_steps
         self.gamma = gamma
+        self.reset_timeout_seconds = reset_timeout_seconds
+        self.rollout_request_timeout_seconds = rollout_request_timeout_seconds
         self.adapter = create_adapter(cfg, device="cpu")
         self.env = self.adapter.make_libero_env(
             task_suite_name=benchmark,
             task_id=task_id,
             seed=seed + worker_id,
             cycle_init_states=True,
+            hard_reset=libero_hard_reset,
         )
         self.task_description = self.adapter.default_prompt
 
     def run(self) -> None:
+        try:
+            self._run_rollouts()
+        except Exception:
+            print(f"RolloutWorker {self.worker_id} failed:\n{traceback.format_exc()}", flush=True)
+            raise
+
+    def _run_rollouts(self) -> None:
         np.random.seed(self.worker_id)
         while True:
-            observation = _reset_env(self.env)
+            observation = _reset_env(self.env, self.reset_timeout_seconds)
             episode_return = 0.0
             episode_length = 0
             success = False
@@ -534,7 +619,10 @@ class RolloutWorkerActor:
 
             while episode_length < self.max_episode_steps:
                 model_observation = prepare_one_obs(self.adapter, observation, self.task_description)
-                inference = ray.get(self.inference_actor.request.remote(model_observation, False))
+                inference = ray.get(
+                    self.inference_actor.request.remote(model_observation, False),
+                    timeout=self.rollout_request_timeout_seconds,
+                )
                 env_actions = postprocess_action_chunk(
                     self.adapter,
                     inference["normalized_actions"],
@@ -587,7 +675,10 @@ class RolloutWorkerActor:
                     bootstrap_value = 0.0
                     if not is_terminal:
                         bootstrap_observation = prepare_one_obs(self.adapter, next_observation, self.task_description)
-                        bootstrap_value = ray.get(self.inference_actor.value.remote(bootstrap_observation))
+                        bootstrap_value = ray.get(
+                            self.inference_actor.value.remote(bootstrap_observation),
+                            timeout=self.rollout_request_timeout_seconds,
+                        )
                     self.replay_buffer.add_trajectory.remote(
                         _pack_trajectory(
                             segment,
@@ -672,6 +763,7 @@ class TrainerActor(TrainerActorCom):
         max_policy_lag: int,
         max_sample_reuse: int,
         use_bf16: bool,
+        replay_wait_timeout_seconds: float,
     ):
         super().__init__()
         self.rank = rank
@@ -698,6 +790,7 @@ class TrainerActor(TrainerActorCom):
         self.recompute_value = recompute_value
         self.max_policy_lag = max_policy_lag
         self.max_sample_reuse = max_sample_reuse
+        self.replay_wait_timeout_seconds = replay_wait_timeout_seconds
         self.use_bf16 = use_bf16
         self.global_step = 0
         self.policy_version = 0
@@ -745,26 +838,45 @@ class TrainerActor(TrainerActorCom):
             "trainable": sum(
                 parameter.numel() for parameter in self.base_model.parameters() if parameter.requires_grad
             ),
+            "policy_version": self.policy_version,
         }
         print(f"TrainerActor {self.rank}: DeepSpeed pi0.5 initialized: {summary}", flush=True)
         return summary
 
     def run_training_epoch(self) -> dict[str, float]:
-        trajectories: list[Trajectory] = []
-        while not trajectories:
-            trajectories = ray.get(
+        waiting_started_at = time.perf_counter()
+        samples: list[SampledTrajectory] = []
+        while not samples:
+            remaining = self.replay_wait_timeout_seconds - (time.perf_counter() - waiting_started_at)
+            if remaining <= 0:
+                replay_stats = ray.get(self.replay_buffer.get_stats.remote(), timeout=5)
+                raise TimeoutError(
+                    f"Replay wait exceeded {self.replay_wait_timeout_seconds:g}s: "
+                    f"step={self.global_step}, policy_version={self.policy_version}, "
+                    f"required_steps={self.super_batch_size}, stats={replay_stats}"
+                )
+            samples = ray.get(
                 self.replay_buffer.sample_trajectories.remote(
                     self.super_batch_size,
                     self.policy_version,
                     self.max_policy_lag,
                     self.max_sample_reuse,
-                )
+                ),
+                timeout=remaining,
             )
-            if trajectories:
+            if samples:
                 break
             time.sleep(0.5)
-        batch = self._flatten_trajectories(trajectories)
+        batch_started_at = time.perf_counter()
+        batch = self._flatten_trajectories(samples)
+        training_started_at = time.perf_counter()
         metrics = self._train_super_batch(batch)
+        metrics["system/replay_wait_seconds"] = batch_started_at - waiting_started_at
+        metrics["system/prepare_batch_seconds"] = training_started_at - batch_started_at
+        metrics["system/ppo_update_seconds"] = time.perf_counter() - training_started_at
+        metrics["system/training_compute_seconds"] = (
+            metrics["system/prepare_batch_seconds"] + metrics["system/ppo_update_seconds"]
+        )
         metrics["global_step"] = float(self.global_step)
         metrics["policy_version"] = float(self.policy_version)
         return metrics
@@ -804,7 +916,8 @@ class TrainerActor(TrainerActorCom):
             gae_lambda=self.gae_lambda,
         )
 
-    def _flatten_trajectories(self, trajectories: list[Trajectory]) -> dict[str, Any]:
+    def _flatten_trajectories(self, samples: list[SampledTrajectory]) -> dict[str, Any]:
+        trajectories = [sample.trajectory for sample in samples]
         observations: list[model_types.Observation[torch.Tensor]] = []
         arrays: dict[str, list[np.ndarray]] = {
             "chains": [],
@@ -847,26 +960,29 @@ class TrainerActor(TrainerActorCom):
                 else:
                     current_bootstraps.append(float(trajectory.bootstrap_value))
 
-        for trajectory_index, trajectory in enumerate(trajectories):
+        for trajectory_index, sample in enumerate(samples):
+            trajectory = sample.trajectory
+            indices = sample.indices
             values = None if current_values is None else current_values[trajectory_index]
             bootstrap = None if current_bootstraps is None else current_bootstraps[trajectory_index]
             advantages, returns = self._compute_gae(trajectory, values, bootstrap)
-            observations.extend(trajectory.observations)
-            arrays["chains"].append(trajectory.chains)
-            arrays["old_logprobs"].append(trajectory.old_logprobs)
-            arrays["old_means"].append(trajectory.old_means)
-            arrays["old_stds"].append(trajectory.old_stds)
-            arrays["denoise_timesteps"].append(trajectory.denoise_timesteps)
-            arrays["denoise_indices"].append(trajectory.denoise_indices)
-            arrays["old_velocities"].append(trajectory.old_velocities)
-            arrays["policy_versions"].append(trajectory.policy_versions)
-            arrays["insert_times_ms"].append(trajectory.insert_times_ms)
-            arrays["advantages"].append(advantages)
-            arrays["returns"].append(returns)
+            observations.extend(trajectory.observations[index] for index in indices)
+            arrays["chains"].append(trajectory.chains[indices])
+            arrays["old_logprobs"].append(trajectory.old_logprobs[indices])
+            arrays["old_means"].append(trajectory.old_means[indices])
+            arrays["old_stds"].append(trajectory.old_stds[indices])
+            arrays["denoise_timesteps"].append(trajectory.denoise_timesteps[indices])
+            arrays["denoise_indices"].append(trajectory.denoise_indices[indices])
+            arrays["old_velocities"].append(trajectory.old_velocities[indices])
+            arrays["policy_versions"].append(trajectory.policy_versions[indices])
+            arrays["insert_times_ms"].append(trajectory.insert_times_ms[indices])
+            arrays["advantages"].append(advantages[indices])
+            arrays["returns"].append(returns[indices])
 
-        limit = self.super_batch_size
-        flattened = {name: np.concatenate(values, axis=0)[:limit] for name, values in arrays.items()}
-        flattened["observations"] = observations[:limit]
+        if len(observations) != self.super_batch_size:
+            raise RuntimeError(f"Expected {self.super_batch_size} replay samples, got {len(observations)}")
+        flattened = {name: np.concatenate(values, axis=0) for name, values in arrays.items()}
+        flattened["observations"] = observations
         return flattened
 
     def _update_learning_rates(self) -> dict[str, float]:
@@ -890,6 +1006,7 @@ class TrainerActor(TrainerActorCom):
     def _train_super_batch(self, batch: dict[str, Any]) -> dict[str, float]:
         device = next(self.base_model.parameters()).device
         count = len(batch["observations"])
+        training_policy_version = self.policy_version
         learning_rates = self._update_learning_rates()
         order = np.random.permutation(count)
         advantages = torch.from_numpy(batch["advantages"]).to(device=device, dtype=torch.float32)
@@ -978,7 +1095,7 @@ class TrainerActor(TrainerActorCom):
         metrics = {key: float(np.mean([row[key] for row in metric_rows])) for key in metric_rows[0]}
         metrics.update(learning_rates)
         policy_versions = batch["policy_versions"].astype(np.int64)
-        version_lags = np.maximum(self.policy_version - policy_versions, 0)
+        version_lags = np.maximum(training_policy_version - policy_versions, 0)
         sample_ages = np.maximum(int(time.time() * 1000) - batch["insert_times_ms"], 0)
         metrics["rollout/version_lag_mean"] = float(version_lags.mean())
         metrics["rollout/version_lag_p95"] = float(np.quantile(version_lags, 0.95))
@@ -1021,6 +1138,8 @@ def _validate_first_version_args(args: argparse.Namespace) -> None:
         raise ValueError("inference_batch must be positive")
     if args.inference_timeout_ms < 0:
         raise ValueError("inference_timeout_ms must be non-negative")
+    if min(args.reset_timeout_seconds, args.rollout_request_timeout_seconds, args.replay_wait_timeout_seconds) <= 0:
+        raise ValueError("reset, rollout request and replay wait timeouts must be positive")
     if args.train_batch_size <= 0 or args.accumulation_steps <= 0:
         raise ValueError("train_batch_size and accumulation_steps must be positive")
     if args.rollout_local_buf <= 0:
@@ -1040,6 +1159,9 @@ def _validate_first_version_args(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"Rollout Python executable not found: {rollout_python}")
     if not os.access(rollout_python, os.X_OK):
         raise PermissionError(f"Rollout Python is not executable: {rollout_python}")
+    libero_repo = Path(args.libero_repo_dir)
+    if not (libero_repo / "libero" / "libero" / "bddl_files").is_dir():
+        raise FileNotFoundError(f"LIBERO repository or benchmark assets missing: {libero_repo}")
 
 
 def main(args: argparse.Namespace) -> None:
@@ -1093,6 +1215,7 @@ def main(args: argparse.Namespace) -> None:
         max_policy_lag=args.max_policy_lag,
         max_sample_reuse=args.max_sample_reuse,
         use_bf16=args.use_bf16,
+        replay_wait_timeout_seconds=args.replay_wait_timeout_seconds,
     )
     inference_actor = InferenceActor.remote(
         actor_id=0,
@@ -1152,7 +1275,9 @@ def main(args: argparse.Namespace) -> None:
     ray.get(
         [
             trainer.broadcast_weights.remote(args.broadcast_group_name),
-            inference_actor.receive_and_update_weights.remote(args.broadcast_group_name),
+            inference_actor.receive_and_update_weights.remote(
+                args.broadcast_group_name, trainer_summary["policy_version"]
+            ),
         ]
     )
 
@@ -1170,11 +1295,13 @@ def main(args: argparse.Namespace) -> None:
             max_episode_steps=args.max_episode_steps,
             gamma=args.gamma,
             seed=args.seed,
+            libero_hard_reset=args.libero_hard_reset,
+            reset_timeout_seconds=args.reset_timeout_seconds,
+            rollout_request_timeout_seconds=args.rollout_request_timeout_seconds,
         )
         for worker_id in range(args.num_rollout_workers)
     ]
-    for worker in rollout_workers:
-        worker.run.remote()
+    rollout_tasks = [worker.run.remote() for worker in rollout_workers]
     print(
         f"AcceRL pi0.5 started: trainer={trainer_summary}, workers={len(rollout_workers)}, log_dir={log_dir}",
         flush=True,
@@ -1183,16 +1310,27 @@ def main(args: argparse.Namespace) -> None:
     try:
         global_step = 0
         while global_step < args.train_iters:
-            started_at = time.time()
-            metrics = ray.get(trainer.run_training_epoch.remote())
+            started_at = time.perf_counter()
+            training_task = trainer.run_training_epoch.remote()
+            ready, _ = ray.wait([training_task, *rollout_tasks], num_returns=1)
+            if ready[0] != training_task:
+                ray.get(ready[0])
+                raise RuntimeError("A rollout worker exited unexpectedly")
+            metrics = ray.get(training_task)
             global_step = int(metrics["global_step"])
+            sync_started_at = time.perf_counter()
             ray.get(
                 [
                     trainer.broadcast_weights.remote(args.broadcast_group_name),
-                    inference_actor.receive_and_update_weights.remote(args.broadcast_group_name),
+                    inference_actor.receive_and_update_weights.remote(
+                        args.broadcast_group_name, int(metrics["policy_version"])
+                    ),
                 ]
             )
-            metrics["system/train_and_sync_seconds"] = time.time() - started_at
+            sync_finished_at = time.perf_counter()
+            metrics["system/weight_sync_seconds"] = sync_finished_at - sync_started_at
+            metrics["system/train_and_sync_seconds"] = sync_finished_at - started_at
+            metrics.update(ray.get(inference_actor.get_timing_stats.remote()))
             metrics.update(ray.get(stats_actor.get_stats.remote()))
             metrics.update(ray.get(replay_buffer.get_stats.remote()))
 
@@ -1202,7 +1340,13 @@ def main(args: argparse.Namespace) -> None:
                     f"policy={metrics['loss/policy']:.5f} value={metrics['loss/value']:.5f} "
                     f"kl={metrics['loss/behavior_kl']:.5f} "
                     f"lag={metrics['rollout/version_lag_mean']:.1f} "
-                    f"return={metrics['rollout/return_mean']:.3f}",
+                    f"return={metrics['rollout/return_mean']:.3f} "
+                    f"wait={metrics['system/replay_wait_seconds']:.3f}s "
+                    f"prepare={metrics['system/prepare_batch_seconds']:.3f}s "
+                    f"ppo={metrics['system/ppo_update_seconds']:.3f}s "
+                    f"infer_batch={metrics['system/inference_batch_seconds_mean']:.3f}s "
+                    f"infer_request={metrics['system/inference_request_latency_seconds_mean']:.3f}s "
+                    f"sync={metrics['system/weight_sync_seconds']:.3f}s",
                     flush=True,
                 )
                 for name, value in metrics.items():

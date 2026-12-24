@@ -45,12 +45,15 @@ class Pi05AcceRLConfig:
     compute_dtype: str = "bfloat16"
     trainable_scope: Pi05TrainableScope = "action_expert_and_heads"
     action_chunk_steps: int = 1
+    init_trainable_ckpt: str | None = None
 
     def validate(self) -> None:
         if not Path(self.checkpoint_path).exists():
             raise FileNotFoundError(f"pi0.5 checkpoint not found: {self.checkpoint_path}")
         if self.lora_adapter_path is not None and not Path(self.lora_adapter_path).exists():
             raise FileNotFoundError(f"pi0.5 LoRA adapter not found: {self.lora_adapter_path}")
+        if self.init_trainable_ckpt is not None and not Path(self.init_trainable_ckpt).is_file():
+            raise FileNotFoundError(f"AcceRL initialization checkpoint not found: {self.init_trainable_ckpt}")
         if self.num_denoise_steps <= 0:
             raise ValueError("num_denoise_steps must be positive")
         if self.action_chunk_steps <= 0:
@@ -245,6 +248,16 @@ def build_pi05_actor_critic(
         cfg.trainable_scope,
         has_lora_adapter=cfg.lora_adapter_path is not None,
     )
+    if cfg.init_trainable_ckpt is not None:
+        state = torch.load(cfg.init_trainable_ckpt, map_location="cpu", weights_only=True)
+        expected = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+        if set(state) != expected:
+            raise ValueError(
+                "AcceRL initialization checkpoint does not match the trainable scope: "
+                f"missing={sorted(expected - set(state))[:10]}, unexpected={sorted(set(state) - expected)[:10]}"
+            )
+        model.load_state_dict(state, strict=False)
+        print(f"Loaded AcceRL initialization checkpoint: {cfg.init_trainable_ckpt} ({len(state)} tensors)", flush=True)
     check_pi05_action_contract(cfg, adapter, model, nested_mdp)
     return adapter, model, nested_mdp
 
