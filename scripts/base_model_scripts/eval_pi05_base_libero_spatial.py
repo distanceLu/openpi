@@ -20,8 +20,8 @@ import requests
 import torch
 from tqdm import tqdm
 
-from openpi.rl import libero_rendering
-from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
+from openpi.shared import libero_rendering
+from openpi.policies.libero_adapter import Pi05LiberoAdapter
 
 
 @dataclass
@@ -72,7 +72,7 @@ def _jsonable(value: Any) -> Any:
 
 def run_episode(
     env: Any,
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     client: Pi05BaseClient,
     args: argparse.Namespace,
     task_id: int,
@@ -166,7 +166,7 @@ def run_episode(
 
 
 def evaluate_task(args: argparse.Namespace, task_id: int, client: Pi05BaseClient) -> dict[str, Any]:
-    adapter = Pi05LiberoRLAdapter(
+    adapter = Pi05LiberoAdapter(
         checkpoint_path=args.checkpoint,
         reference_dir=args.norm_stats_dir,
         assets_dir=args.assets_dir,

@@ -9,7 +9,7 @@ from uuid import UUID
 
 import pytest
 
-from openpi.rl import libero_rendering as rendering
+from openpi.shared import libero_rendering as rendering
 
 
 GPU = "GPU-0b1bf914-f1ce-7d88-bbdb-c3c8b541f0ab"
@@ -45,10 +45,7 @@ def test_discovery_without_drm(monkeypatch):
 @pytest.mark.parametrize("identity", [{"pci": "0000:40:00.0"}, {"uuid": "GPU-other"}, {}])
 def test_reject_unverified_card(monkeypatch, identity):
     monkeypatch.setattr(rendering, "_binding", lambda request: BINDING)
-    options = rendering.worker_options("egl", "inference", GPU, 3, "python")
-    variables = options["runtime_env"]["env_vars"]
-    assert options["num_gpus"] == 0
-    assert variables["CUDA_VISIBLE_DEVICES"] == ""
+    variables = rendering.worker_variables("egl", "inference", GPU)
     assert variables["MUJOCO_EGL_DEVICE_ID"] == "1"
     for name, value in variables.items():
         monkeypatch.setenv(name, value)

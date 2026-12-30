@@ -156,16 +156,10 @@ def _variables(backend, request=None):
     return variables
 
 
-def worker_options(backend, render_gpu, inference_uuid, worker_id, python):
-    """Reserve CUDA resources for the model actors and select EGL only in the rollout."""
+def worker_variables(backend, render_gpu, inference_uuid):
+    """Resolve the rendering device independently of the worker scheduler."""
     request = inference_uuid if render_gpu == "inference" else _render_gpu(render_gpu)
-    variables = _variables(backend, request)
-    variables.update(
-        CUDA_VISIBLE_DEVICES="",
-        RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES="1",
-        ACCERL_RENDER_WORKER=str(worker_id),
-    )
-    return {"num_gpus": 0, "runtime_env": {"py_executable": str(python), "env_vars": variables}}
+    return _variables(backend, request)
 
 
 def prepare_evaluation(backend, render_gpu, device):

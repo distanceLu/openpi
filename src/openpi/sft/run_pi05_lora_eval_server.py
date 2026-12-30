@@ -3,26 +3,15 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any
 
 SRC_DIR = Path(__file__).resolve().parents[2]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-import torch
 import uvicorn
 from fastapi import FastAPI
-from pydantic import BaseModel
 
-from openpi.models import model as _model
-from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
-from openpi.rl.openpi_policy_server import _jsonable_observation_to_torch
-
-
-class SampleRequest(BaseModel):
-    observation: Any
-    mode: str = "eval"
-    return_values: bool = False
+from openpi.serving.libero_eval import create_app
 
 
 def _resolve_latest_adapter(path: Path) -> Path:
@@ -47,55 +36,14 @@ def create_eval_app(
     device: str,
     num_denoise_steps: int,
 ) -> FastAPI:
-    adapter_path = _resolve_latest_adapter(sft_output_dir)
-    adapter = Pi05LiberoRLAdapter(
+    return create_app(
         checkpoint_path=base_checkpoint,
-        lora_adapter_path=adapter_path,
+        lora_adapter_path=_resolve_latest_adapter(sft_output_dir),
         reference_dir=reference_dir,
         assets_dir=assets_dir,
         device=device,
-        checkpoint_uses_extra_delta_transform=False,
+        num_denoise_steps=num_denoise_steps,
     )
-    model = adapter.load_pi05_model_from_checkpoint()
-    model.eval()
-    model_device = next(model.parameters()).device
-    app = FastAPI(title="PI0.5 native SFT evaluation server")
-
-    @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "inference": "native_sample_actions",
-            "base_checkpoint": str(base_checkpoint),
-            "sft_adapter": str(adapter_path / "adapter_model.safetensors" if adapter_path.is_dir() else adapter_path),
-            "num_denoise_steps": num_denoise_steps,
-        }
-
-    @app.post("/sample")
-    def sample(request: SampleRequest) -> dict[str, Any]:
-        observation_dict = _jsonable_observation_to_torch(request.observation, model_device)
-        observation = _model.Observation.from_dict(observation_dict)
-        with torch.inference_mode():
-            actions = model.sample_actions(
-                device=model_device,
-                observation=observation,
-                num_steps=num_denoise_steps,
-            )
-        if not torch.isfinite(actions).all():
-            raise FloatingPointError("Native PI0.5 sampler produced NaN/Inf actions")
-        return {
-            "action": actions.detach().cpu().float().tolist(),
-            "chains": [],
-            "denoise_logprobs": [],
-            "denoise_means": [],
-            "denoise_stds": [],
-            "denoise_timesteps": [],
-            "denoise_indices": [],
-            "velocities": [],
-            "values": [0.0],
-        }
-
-    return app
 
 
 def main() -> None:

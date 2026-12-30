@@ -17,9 +17,9 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from openpi.rl import libero_rendering
-from openpi.rl.libero_adapter import LIBERO_IMAGE_KEYS, Pi05LiberoRLAdapter
-from openpi.rl.libero_http_client import OpenPIServerClient
+from openpi.shared import libero_rendering
+from openpi.policies.libero_adapter import LIBERO_IMAGE_KEYS, Pi05LiberoAdapter
+from openpi.serving.libero_eval import OpenPIServerClient
 
 
 def _checkpoint_step(health: dict[str, Any], explicit_step: int | None) -> int:
@@ -75,7 +75,7 @@ def _write_rollout_metrics(args: argparse.Namespace, summary: dict[str, Any], ch
 def evaluate_task(
     args: argparse.Namespace,
     client: OpenPIServerClient,
-    adapter: Pi05LiberoRLAdapter,
+    adapter: Pi05LiberoAdapter,
     task_id: int,
 ) -> dict[str, Any]:
     env = adapter.make_libero_env(
@@ -246,7 +246,7 @@ def main() -> None:
         )
     print(json.dumps({"event": "sft_server_ready", **health}), flush=True)
 
-    adapter = Pi05LiberoRLAdapter(
+    adapter = Pi05LiberoAdapter(
         checkpoint_path=args.base_checkpoint,
         reference_dir=args.reference_dir,
         assets_dir=args.assets_dir,

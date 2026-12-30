@@ -16,8 +16,8 @@ import numpy as np
 import requests
 import torch
 
-from openpi.rl import libero_rendering
-from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
+from openpi.shared import libero_rendering
+from openpi.policies.libero_adapter import Pi05LiberoAdapter
 
 
 class BasePolicyClient:
@@ -54,7 +54,7 @@ def _to_jsonable(value: Any) -> Any:
 
 
 def evaluate_task(args: argparse.Namespace, suite: str, task_id: int) -> dict[str, Any]:
-    adapter = Pi05LiberoRLAdapter(
+    adapter = Pi05LiberoAdapter(
         checkpoint_path=args.checkpoint,
         reference_dir=args.norm_stats_dir,
         assets_dir=args.assets_dir,

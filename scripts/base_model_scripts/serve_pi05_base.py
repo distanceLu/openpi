@@ -12,7 +12,7 @@ if str(SRC_DIR) not in sys.path:
 
 import uvicorn
 
-from openpi.rl.openpi_policy_server import create_app
+from openpi.serving.libero_eval import create_app
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,12 +48,6 @@ def main() -> None:
         assets_dir=args.assets_dir,
         device=args.device,
         num_denoise_steps=args.num_denoise_steps,
-        sample_method="flow_ode",
-        full_model_training=False,
-        default_prompt="",
-        checkpoint_interval=0,
-        tensorboard_log_dir=None,
-        monitor_log_dir=str(OPENPI_DIR / "logs/pi05_base_libero_server"),
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

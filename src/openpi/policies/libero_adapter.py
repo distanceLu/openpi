@@ -10,7 +10,7 @@ import torch
 
 from openpi import transforms
 from openpi.models import model as _model
-from openpi.rl import libero_rendering
+from openpi.shared import libero_rendering
 from openpi.shared import normalize as _normalize
 from openpi.training import config as _config
 
@@ -31,8 +31,8 @@ LIBERO_STATE_PART_KEYS = (
 
 
 @dataclasses.dataclass
-class Pi05LiberoRLAdapter:
-    """Glue code between Libero raw env data and openpi pi0.5 RL modules."""
+class Pi05LiberoAdapter:
+    """Convert LIBERO observations and actions for pi0.5 PyTorch policies."""
 
     train_config_name: str = "pi05_libero"
     checkpoint_path: str | Path | None = None
@@ -211,7 +211,7 @@ class Pi05LiberoRLAdapter:
             model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
         elif (checkpoint / "params").exists():
             raise FileNotFoundError(
-                "Found a JAX params checkpoint, but this RL implementation uses the PyTorch pi0.5 model. "
+                "Found a JAX params checkpoint, but this adapter uses the PyTorch pi0.5 model. "
                 "Please provide a .safetensors PyTorch checkpoint."
             )
         else:
@@ -398,7 +398,7 @@ class Pi05LiberoRLAdapter:
     @staticmethod
     def _numpy_tree_to_torch_batch(tree: Any) -> Any:
         if isinstance(tree, dict):
-            return {key: Pi05LiberoRLAdapter._numpy_tree_to_torch_batch(value) for key, value in tree.items()}
+            return {key: Pi05LiberoAdapter._numpy_tree_to_torch_batch(value) for key, value in tree.items()}
         if isinstance(tree, np.ndarray):
             return torch.from_numpy(np.asarray(tree)).unsqueeze(0)
         if isinstance(tree, np.generic):
