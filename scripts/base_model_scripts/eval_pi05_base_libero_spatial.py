@@ -20,6 +20,7 @@ import requests
 import torch
 from tqdm import tqdm
 
+from openpi.rl import libero_rendering
 from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
 
 
@@ -284,6 +285,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=OPENPI_DIR / "logs/pi05_base_libero_spatial/results.json",
     )
+    libero_rendering.add_render_arguments(parser)
     args = parser.parse_args()
     if args.episodes_per_task <= 0 or args.max_episode_steps <= 0 or args.max_policy_calls <= 0:
         parser.error("Episode counts, max steps, and max policy calls must be positive")
@@ -298,6 +300,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=None)
     print(
         json.dumps(
             {

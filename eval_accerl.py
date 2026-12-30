@@ -25,8 +25,6 @@ for name, value in {
     "NUMBA_CACHE_DIR": ENV_DIR / "cache/numba",
     "MPLCONFIGDIR": ENV_DIR / "cache/matplotlib",
     "XDG_CACHE_HOME": ENV_DIR / "cache",
-    "MUJOCO_GL": "osmesa",
-    "PYOPENGL_PLATFORM": "osmesa",
     "NUMBA_DISABLE_JIT": "1",
     "TOKENIZERS_PARALLELISM": "false",
     "OMP_NUM_THREADS": "4",
@@ -45,6 +43,7 @@ sys.path[:0] = [
 import numpy as np
 import torch
 
+from openpi.rl import libero_rendering
 from pi05_utils import (
     Pi05AcceRLConfig,
     build_pi05_actor_critic,
@@ -76,6 +75,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output-dir", type=Path, default=REPO / "output/eval")
+    libero_rendering.add_render_arguments(parser)
     args = parser.parse_args()
     if args.episodes < 1 or args.max_episode_steps < 1 or args.num_denoise_steps < 1:
         parser.error("episodes, max-episode-steps and num-denoise-steps must be positive")
@@ -177,6 +177,7 @@ def evaluate_task(args, label, adapter, nested, task_id):
 
 def main() -> None:
     args = parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=args.device)
     checkpoints = {}
     for label in args.models:
         path = (resolve_accerl_checkpoint(args.accerl_ckpt) if label == "accerl"

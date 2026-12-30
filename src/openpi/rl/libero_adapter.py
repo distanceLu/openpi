@@ -10,6 +10,7 @@ import torch
 
 from openpi import transforms
 from openpi.models import model as _model
+from openpi.rl import libero_rendering
 from openpi.shared import normalize as _normalize
 from openpi.training import config as _config
 
@@ -47,6 +48,8 @@ class Pi05LiberoRLAdapter:
     env_action_dim: int = 7
     checkpoint_uses_extra_delta_transform: bool = True
 
+    renderer_info: dict[str, Any] = dataclasses.field(init=False, default_factory=dict, repr=False)
+
     def __post_init__(self) -> None:
         self.train_config = _config.get_config(self.train_config_name)
         self.data_config = self.train_config.data.create(self.train_config.assets_dirs, self.train_config.model)
@@ -82,6 +85,7 @@ class Pi05LiberoRLAdapter:
         if str(libero_repo_dir) not in sys.path:
             sys.path.insert(0, str(libero_repo_dir))
 
+        libero_rendering.prepare_environment()
         try:
             from libero.libero import benchmark
             from libero.libero.envs import OffScreenRenderEnv
@@ -120,6 +124,11 @@ class Pi05LiberoRLAdapter:
             ignore_done=kwargs.pop("ignore_done", True),
             **kwargs,
         )
+        try:
+            self.renderer_info = libero_rendering.verify_renderer(env)
+        except BaseException:
+            env.close()
+            raise
         if hasattr(env, "seed"):
             env.seed(seed)
 
@@ -176,6 +185,7 @@ class Pi05LiberoRLAdapter:
                 "init_state_index": initial_state_index,
                 "cycle_init_states": cycle_init_states,
                 "camera_resolution": [256, 256],
+                "renderer": self.renderer_info,
                 "bddl_file": str(bddl_file),
             },
             flush=True,

@@ -18,6 +18,7 @@ import torch
 from tqdm import tqdm
 
 from openpi.rl.http_protocol import RolloutUpdateRequest
+from openpi.rl import libero_rendering
 from openpi.rl.libero_adapter import LIBERO_IMAGE_KEYS, Pi05LiberoRLAdapter
 from openpi.rl.libero_http_client import OpenPIServerClient
 
@@ -329,11 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Match the checkpoint's action convention; SFT trained with extra_delta_transform=False uses --no-checkpoint-uses-extra-delta-transform.",
     )
     parser.add_argument("--submit", action="store_true")
+    libero_rendering.add_render_arguments(parser)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=None)
     if not 0.0 < args.gamma <= 1.0:
         raise ValueError(f"gamma must be in (0, 1], got {args.gamma}")
     if args.max_episode_steps <= 0:

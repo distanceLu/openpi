@@ -17,6 +17,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from openpi.rl import libero_rendering
 from openpi.rl.libero_adapter import LIBERO_IMAGE_KEYS, Pi05LiberoRLAdapter
 from openpi.rl.libero_http_client import OpenPIServerClient
 
@@ -221,11 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write downstream LIBERO rollout success metrics to this TensorBoard run directory.",
     )
+    libero_rendering.add_render_arguments(parser)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=None)
     if args.episodes <= 0 or args.max_episode_steps <= 0 or args.diagnostics_interval <= 0 or args.video_fps <= 0:
         raise ValueError("Episode, step, diagnostics interval, and video FPS values must be positive")
     if not 1 <= args.execute_horizon <= 10:

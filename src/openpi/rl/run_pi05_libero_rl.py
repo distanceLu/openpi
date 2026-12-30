@@ -10,6 +10,7 @@ if str(SRC_DIR) not in sys.path:
 
 import torch
 
+from openpi.rl import libero_rendering
 from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
 from openpi.rl.pi05_action_head import Pi05GaussianActionHead
 from openpi.rl.pi05_nested_mdp import Pi05NestedMDP, Pi05NestedMDPConfig
@@ -70,11 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
+    libero_rendering.add_render_arguments(parser)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=args.device)
     torch.manual_seed(args.seed)
 
     adapter = Pi05LiberoRLAdapter(

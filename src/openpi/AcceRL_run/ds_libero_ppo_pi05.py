@@ -26,8 +26,6 @@ import time
 import traceback
 from typing import TYPE_CHECKING, Any
 
-os.environ.setdefault("MUJOCO_GL", "osmesa")
-os.environ.setdefault("PYOPENGL_PLATFORM", "osmesa")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("RAY_DEDUP_LOGS", "0")
 
@@ -50,6 +48,7 @@ import ray
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from openpi.rl import libero_rendering
 from openpi.rl.pi05_denoising import normal_entropy
 from openpi.rl.pi05_losses import compute_diagonal_gaussian_kl_loss
 from openpi.rl.pi05_losses import compute_pi05_ppo_loss
@@ -176,6 +175,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt-every-steps", type=int, default=50)
     parser.add_argument("--log-every-steps", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
+    libero_rendering.add_render_arguments(parser)
     return parser.parse_args()
 
 
@@ -419,6 +419,9 @@ class InferenceActor(InferenceActorCom):
             flush=True,
         )
 
+    def get_gpu_uuid(self) -> str:
+        return libero_rendering.gpu_uuid()
+
     async def request(
         self,
         observation: model_types.Observation[torch.Tensor],
@@ -600,6 +603,9 @@ class RolloutWorkerActor:
             hard_reset=libero_hard_reset,
         )
         self.task_description = self.adapter.default_prompt
+
+    def get_renderer_info(self) -> dict[str, Any]:
+        return self.adapter.renderer_info
 
     def run(self) -> None:
         try:
@@ -1281,33 +1287,44 @@ def main(args: argparse.Namespace) -> None:
         ]
     )
 
-    rollout_runtime_env = {"py_executable": str(Path(args.rollout_python).resolve())}
-    rollout_workers = [
-        RolloutWorkerActor.options(runtime_env=rollout_runtime_env).remote(
-            inference_actor=inference_actor,
-            replay_buffer=replay_buffer,
-            stats_actor=stats_actor,
-            worker_id=worker_id,
-            cfg=cfg,
-            benchmark=args.benchmark,
-            task_id=args.task_id,
-            rollout_local_buf=args.rollout_local_buf,
-            max_episode_steps=args.max_episode_steps,
-            gamma=args.gamma,
-            seed=args.seed,
-            libero_hard_reset=args.libero_hard_reset,
-            reset_timeout_seconds=args.reset_timeout_seconds,
-            rollout_request_timeout_seconds=args.rollout_request_timeout_seconds,
-        )
-        for worker_id in range(args.num_rollout_workers)
-    ]
-    rollout_tasks = [worker.run.remote() for worker in rollout_workers]
-    print(
-        f"AcceRL pi0.5 started: trainer={trainer_summary}, workers={len(rollout_workers)}, log_dir={log_dir}",
-        flush=True,
-    )
-
+    rollout_workers = []
     try:
+        inference_uuid = None
+        if args.render_backend == "egl" and args.render_gpu == "inference":
+            inference_uuid = ray.get(inference_actor.get_gpu_uuid.remote())
+        python = str(Path(args.rollout_python).resolve())
+        for worker_id in range(args.num_rollout_workers):
+            options = libero_rendering.worker_options(
+                args.render_backend, args.render_gpu, inference_uuid, worker_id, python
+            )
+            worker = RolloutWorkerActor.options(**options).remote(
+                inference_actor=inference_actor,
+                replay_buffer=replay_buffer,
+                stats_actor=stats_actor,
+                worker_id=worker_id,
+                cfg=cfg,
+                benchmark=args.benchmark,
+                task_id=args.task_id,
+                rollout_local_buf=args.rollout_local_buf,
+                max_episode_steps=args.max_episode_steps,
+                gamma=args.gamma,
+                seed=args.seed,
+                libero_hard_reset=args.libero_hard_reset,
+                reset_timeout_seconds=args.reset_timeout_seconds,
+                rollout_request_timeout_seconds=args.rollout_request_timeout_seconds,
+            )
+            rollout_workers.append(worker)
+        renderers = ray.get(
+            [worker.get_renderer_info.remote() for worker in rollout_workers],
+            timeout=args.reset_timeout_seconds,
+        )
+        (log_dir / "rendering.json").write_text(json.dumps(renderers, indent=2), encoding="utf-8")
+        rollout_tasks = [worker.run.remote() for worker in rollout_workers]
+        print(
+            f"AcceRL pi0.5 started: trainer={trainer_summary}, workers={len(rollout_workers)}, log_dir={log_dir}",
+            flush=True,
+        )
+
         global_step = 0
         while global_step < args.train_iters:
             started_at = time.perf_counter()

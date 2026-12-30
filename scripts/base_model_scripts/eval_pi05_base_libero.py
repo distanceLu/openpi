@@ -16,6 +16,7 @@ import numpy as np
 import requests
 import torch
 
+from openpi.rl import libero_rendering
 from openpi.rl.libero_adapter import Pi05LiberoRLAdapter
 
 
@@ -128,6 +129,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--libero-repo-dir", default="/mnt/data/lcx1/yiqinworkspace/AcceRL/LIBERO")
     parser.add_argument("--extra-delta-transform", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--output", type=Path, required=True)
+    libero_rendering.add_render_arguments(parser)
     args = parser.parse_args()
     if args.episodes <= 0 or args.max_episode_steps <= 0:
         parser.error("--episodes and --max-episode-steps must be positive")
@@ -138,6 +140,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    libero_rendering.prepare_evaluation(args.render_backend, args.render_gpu, device=None)
     results = [evaluate_task(args, args.task_suite, task_id) for task_id in args.task_ids]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(json.dumps(result) for result in results) + "\n")
